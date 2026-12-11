@@ -23,6 +23,14 @@
  */
 export interface SupabaseLikeError {
   message: string;
+  /**
+   * supabase-js puts the raw `Response` here for a non-2xx Edge Function reply
+   * (and returns `data: null`), so the function's `{ error, code }` body is
+   * only reachable through it. Typed `unknown` and narrowed at runtime: real
+   * supabase-js errors type it `any`, PostgrestError has none, and both must
+   * stay assignable.
+   */
+  context?: unknown;
 }
 
 /**
@@ -67,6 +75,44 @@ export class ApiClientError extends Error {
 export interface ApiError {
   error: string;
   code: string;
+}
+
+/** True for a `{ error: string, code: string }` body (the server's error format). */
+function isApiErrorBody(value: unknown): value is ApiError {
+  if (typeof value !== "object" || value === null) return false;
+  const v = value as Record<string, unknown>;
+  return typeof v.code === "string" && v.code.length > 0;
+}
+
+/**
+ * Turn a failed `functions.invoke` into an ApiClientError that keeps the
+ * server's own error code.
+ *
+ * supabase-js answers a non-2xx reply with `data: null` and the Response on
+ * `error.context`, so without this every coded error (LINK_EXPIRED,
+ * RATE_LIMITED, …) collapses to INVOKE_ERROR. Order of preference: a coded
+ * `data` body (some adapters pass it through), then the Response body, then
+ * INVOKE_ERROR with the transport message. Never throws itself.
+ */
+async function invokeFailure(
+  error: SupabaseLikeError,
+  data: unknown,
+): Promise<ApiClientError> {
+  if (isApiErrorBody(data)) {
+    return new ApiClientError(data.error || error.message, data.code);
+  }
+  const context = error.context as { json?: unknown } | null | undefined;
+  if (context && typeof context.json === "function") {
+    try {
+      const body: unknown = await (context.json as () => Promise<unknown>)();
+      if (isApiErrorBody(body)) {
+        return new ApiClientError(body.error || error.message, body.code);
+      }
+    } catch {
+      // Body already read, empty, or not JSON: fall through to the transport error.
+    }
+  }
+  return new ApiClientError(error.message, "INVOKE_ERROR");
 }
 
 export interface ConversationHistoryMessage {
@@ -327,6 +373,139 @@ export interface SendPushRequest {
   body: string;
   data?: Record<string, string>;
 }
+
+// ── Store Types (ebook shop on feathertap.app) ──────────────────────────────
+//
+// Mirrors the "Store" section of ft-server/api-spec/types.ts exactly.
+// Guest checkout, no account. `store` is action-dispatched; `store-download`
+// serves one file per call. Download tokens are opaque: pass them back exactly
+// as received, never parse them.
+
+export type StoreProductId = "open-it-anyway" | "calm-reset";
+
+export type StoreErrorCode =
+  | "INVALID_REQUEST"
+  | "PRODUCT_NOT_FOUND"
+  | "PRODUCT_UNAVAILABLE"
+  | "CONSENT_REQUIRED"
+  | "LINK_INVALID"
+  | "LINK_EXPIRED"
+  | "LINK_REVOKED"
+  | "FILE_NOT_FOUND"
+  | "RATE_LIMITED"
+  | "STRIPE_ERROR"
+  | "STORE_NOT_CONFIGURED"
+  | "INTERNAL_ERROR";
+
+export interface StoreFileSummary {
+  key: string;
+  label: string;
+}
+
+export interface StoreProduct {
+  id: StoreProductId;
+  title: string;
+  /** null = free (email signup, no Stripe). */
+  price_cents: number | null;
+  currency: "usd";
+  adult_only: boolean;
+  /** False while the store is not configured or the product is paused. */
+  available: boolean;
+}
+
+/** Version of the terms the buyer accepted; the server rejects unknown versions. */
+export type StoreTermsVersion = "2026-12-10";
+
+export interface StoreProductsRequest {
+  action: "products";
+}
+export interface StoreProductsResponse {
+  products: StoreProduct[];
+}
+
+export interface StoreCheckoutRequest {
+  action: "checkout";
+  product_id: StoreProductId;
+  terms_version: StoreTermsVersion;
+  terms_accepted: true;
+  /** Required (true) when the product is adult_only. */
+  adult_confirmed?: boolean;
+  /** Optional, unticked by default. No marketing email is sent in v1. */
+  marketing_opt_in: boolean;
+}
+export interface StoreCheckoutResponse {
+  /** Stripe-hosted checkout page; redirect the browser here. */
+  url: string;
+}
+
+export interface StoreOrderRequest {
+  action: "order";
+  /** From the success URL: /store/thanks?session_id=cs_… */
+  session_id: string;
+}
+export type StoreOrderStatus = "ready" | "processing" | "unavailable";
+export interface StoreOrderResponse {
+  status: StoreOrderStatus;
+  product_id?: StoreProductId;
+  /** Masked, e.g. "s•••@gmail.com": where the link was emailed. */
+  email_hint?: string;
+  /** Short-lived token for an immediate download (only within 24 h of payment). */
+  download_token?: string;
+}
+
+export interface StoreLinkRequest {
+  action: "link";
+  token: string;
+}
+/** Validates a token and lists its files. Never counts as a download. */
+export interface StoreLinkResponse {
+  product_id: StoreProductId;
+  title: string;
+  files: StoreFileSummary[];
+  /** ISO time the link stops working. */
+  expires_at: string;
+}
+
+export interface StoreFreeSignupRequest {
+  action: "free";
+  product_id: StoreProductId;
+  email: string;
+  terms_version: StoreTermsVersion;
+  terms_accepted: true;
+  marketing_opt_in: boolean;
+}
+export interface StoreResendLinksRequest {
+  action: "resend";
+  email: string;
+}
+/** free and resend always answer ok, so they never reveal whether an email has orders. */
+export interface StoreOkResponse {
+  ok: true;
+}
+
+export type StoreRequest =
+  | StoreProductsRequest
+  | StoreCheckoutRequest
+  | StoreOrderRequest
+  | StoreLinkRequest
+  | StoreFreeSignupRequest
+  | StoreResendLinksRequest;
+
+export interface StoreDownloadRequest {
+  token: string;
+  file_key: string;
+}
+export interface StoreDownloadResponse {
+  /** Signed storage URL, valid for `expires_in` seconds; the file downloads with `filename`. */
+  url: string;
+  filename: string;
+  expires_in: number;
+}
+
+/** `storeCheckout` params: the request minus the action the client adds. */
+export type StoreCheckoutParams = Omit<StoreCheckoutRequest, "action">;
+/** `storeFreeSignup` params: the request minus the action the client adds. */
+export type StoreFreeSignupParams = Omit<StoreFreeSignupRequest, "action">;
 
 // ── API Client ──────────────────────────────────────────────────────────────
 
@@ -666,6 +845,96 @@ class FeatherTapApi {
       throw new ApiClientError("Invalid response: missing sessionId or modality", "INVALID_RESPONSE");
     }
     return response as SessionScript;
+  }
+
+  // ── Store (guest ebook shop; no account, no auth) ──────────────────────────
+
+  /**
+   * Shared invoke for the store functions. Unlike the older methods above, a
+   * failed call keeps the server's error code (read from `error.context`), so
+   * the UI can tell LINK_EXPIRED from RATE_LIMITED. `isValid` guards the one
+   * field each caller cannot work without.
+   */
+  private async invokeStore<T>(
+    fn: "store" | "store-download",
+    body: StoreRequest | StoreDownloadRequest,
+    isValid: (response: T) => boolean,
+  ): Promise<T> {
+    const { data, error } = await this.supabase.functions.invoke(fn, { body });
+    if (error) throw await invokeFailure(error, data);
+    if (data === null || data === undefined) {
+      throw new ApiClientError("No response received", "EMPTY_RESPONSE");
+    }
+    if (isApiErrorBody(data)) {
+      throw new ApiClientError(data.error || `${fn} failed`, data.code);
+    }
+    if (!isValid(data as T)) {
+      throw new ApiClientError(`Invalid response from ${fn}`, "INVALID_RESPONSE");
+    }
+    return data as T;
+  }
+
+  /** Both products with server-owned prices and availability. */
+  async storeProducts(): Promise<StoreProductsResponse> {
+    return this.invokeStore<StoreProductsResponse>(
+      "store",
+      { action: "products" },
+      (r) => Array.isArray(r.products),
+    );
+  }
+
+  /** Start a paid checkout. Redirect the browser to the returned Stripe URL. */
+  async storeCheckout(params: StoreCheckoutParams): Promise<StoreCheckoutResponse> {
+    return this.invokeStore<StoreCheckoutResponse>(
+      "store",
+      { action: "checkout", ...params },
+      (r) => typeof r.url === "string" && r.url.length > 0,
+    );
+  }
+
+  /** Thank-you page poll: is the order for this Checkout session fulfilled yet? */
+  async storeOrder(sessionId: string): Promise<StoreOrderResponse> {
+    return this.invokeStore<StoreOrderResponse>(
+      "store",
+      { action: "order", session_id: sessionId },
+      (r) => typeof r.status === "string",
+    );
+  }
+
+  /** Validate a download token and list its files. Never counts as a download. */
+  async storeLink(token: string): Promise<StoreLinkResponse> {
+    return this.invokeStore<StoreLinkResponse>(
+      "store",
+      { action: "link", token },
+      (r) => Array.isArray(r.files),
+    );
+  }
+
+  /** Free product: email the buyer a link. Always answers ok (never reveals orders). */
+  async storeFreeSignup(params: StoreFreeSignupParams): Promise<StoreOkResponse> {
+    return this.invokeStore<StoreOkResponse>(
+      "store",
+      { action: "free", ...params },
+      (r) => r.ok === true,
+    );
+  }
+
+  /** Lost-link form: email fresh links for every order on this address. Always ok. */
+  async storeResendLinks(email: string): Promise<StoreOkResponse> {
+    return this.invokeStore<StoreOkResponse>(
+      "store",
+      { action: "resend", email },
+      (r) => r.ok === true,
+    );
+  }
+
+  /** One file of an order: a short-lived signed URL to navigate to. Counts as a download. */
+  async storeDownload(token: string, fileKey: string): Promise<StoreDownloadResponse> {
+    return this.invokeStore<StoreDownloadResponse>(
+      "store-download",
+      { token, file_key: fileKey },
+      (r) => typeof r.url === "string" && r.url.length > 0,
+    );
   }
 }
 

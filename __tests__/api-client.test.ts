@@ -1205,3 +1205,226 @@ describe("api.getWeeklyRecap", () => {
     expect(result.sessions_completed).toBe(0);
   });
 });
+
+// ── Store (guest ebook shop) ──────────────────────────────────────────────
+
+/**
+ * What supabase-js really returns for a non-2xx Edge Function reply:
+ * `data: null`, and the Response on `error.context`. The store methods must
+ * read the server's code out of that body, or every failure looks the same.
+ */
+function httpError(status: number, body: unknown): { data: null; error: { message: string; context: { status: number; json: () => Promise<unknown> } } } {
+  return {
+    data: null,
+    error: {
+      message: "Edge Function returned a non-2xx status code",
+      context: { status, json: async () => body },
+    },
+  };
+}
+
+describe("store methods: request shape and success", () => {
+  test("storeProducts posts action=products to `store` and returns the list", async () => {
+    const products = [
+      { id: "open-it-anyway", title: "Open It Anyway", price_cents: 1200, currency: "usd", adult_only: true, available: true },
+      { id: "calm-reset", title: "The 5-Day Calm Reset", price_cents: null, currency: "usd", adult_only: false, available: true },
+    ];
+    mockInvoke.mockResolvedValue({ data: { products }, error: null });
+
+    const result = await api.storeProducts();
+
+    expect(mockInvoke).toHaveBeenCalledWith("store", { body: { action: "products" } });
+    expect(result.products).toEqual(products);
+  });
+
+  test("storeCheckout adds action=checkout and returns the Stripe URL", async () => {
+    mockInvoke.mockResolvedValue({ data: { url: "https://checkout.stripe.com/c/pay/cs_test_1" }, error: null });
+
+    const result = await api.storeCheckout({
+      product_id: "open-it-anyway",
+      terms_version: "2026-12-10",
+      terms_accepted: true,
+      adult_confirmed: true,
+      marketing_opt_in: false,
+    });
+
+    expect(mockInvoke).toHaveBeenCalledWith("store", {
+      body: {
+        action: "checkout",
+        product_id: "open-it-anyway",
+        terms_version: "2026-12-10",
+        terms_accepted: true,
+        adult_confirmed: true,
+        marketing_opt_in: false,
+      },
+    });
+    expect(result.url).toBe("https://checkout.stripe.com/c/pay/cs_test_1");
+  });
+
+  test("storeOrder sends the Checkout session id", async () => {
+    const order = { status: "ready", product_id: "open-it-anyway", email_hint: "s•••@gmail.com", download_token: "tok.abc" };
+    mockInvoke.mockResolvedValue({ data: order, error: null });
+
+    const result = await api.storeOrder("cs_test_123");
+
+    expect(mockInvoke).toHaveBeenCalledWith("store", { body: { action: "order", session_id: "cs_test_123" } });
+    expect(result).toEqual(order);
+  });
+
+  test("storeOrder passes a processing status straight through", async () => {
+    mockInvoke.mockResolvedValue({ data: { status: "processing" }, error: null });
+    await expect(api.storeOrder("cs_test_123")).resolves.toEqual({ status: "processing" });
+  });
+
+  test("storeLink sends the token exactly as given", async () => {
+    const link = {
+      product_id: "calm-reset",
+      title: "The 5-Day Calm Reset",
+      files: [{ key: "workbook", label: "The 5-Day Calm Reset (PDF)" }],
+      expires_at: "2027-01-09T00:00:00.000Z",
+    };
+    mockInvoke.mockResolvedValue({ data: link, error: null });
+
+    const result = await api.storeLink("a.b+c/d=");
+
+    expect(mockInvoke).toHaveBeenCalledWith("store", { body: { action: "link", token: "a.b+c/d=" } });
+    expect(result).toEqual(link);
+  });
+
+  test("storeFreeSignup adds action=free", async () => {
+    mockInvoke.mockResolvedValue({ data: { ok: true }, error: null });
+
+    const result = await api.storeFreeSignup({
+      product_id: "calm-reset",
+      email: "reader@example.com",
+      terms_version: "2026-12-10",
+      terms_accepted: true,
+      marketing_opt_in: true,
+    });
+
+    expect(mockInvoke).toHaveBeenCalledWith("store", {
+      body: {
+        action: "free",
+        product_id: "calm-reset",
+        email: "reader@example.com",
+        terms_version: "2026-12-10",
+        terms_accepted: true,
+        marketing_opt_in: true,
+      },
+    });
+    expect(result).toEqual({ ok: true });
+  });
+
+  test("storeResendLinks adds action=resend", async () => {
+    mockInvoke.mockResolvedValue({ data: { ok: true }, error: null });
+
+    await expect(api.storeResendLinks("reader@example.com")).resolves.toEqual({ ok: true });
+    expect(mockInvoke).toHaveBeenCalledWith("store", { body: { action: "resend", email: "reader@example.com" } });
+  });
+
+  test("storeDownload calls `store-download` with token and file_key", async () => {
+    const dl = { url: "https://proj.supabase.co/storage/v1/object/sign/x", filename: "Open-It-Anyway-Phone.pdf", expires_in: 60 };
+    mockInvoke.mockResolvedValue({ data: dl, error: null });
+
+    const result = await api.storeDownload("tok.abc", "phone");
+
+    expect(mockInvoke).toHaveBeenCalledWith("store-download", { body: { token: "tok.abc", file_key: "phone" } });
+    expect(result).toEqual(dl);
+  });
+});
+
+describe("store methods: error codes reach the caller", () => {
+  test.each([
+    ["storeLink", 410, "LINK_EXPIRED", () => api.storeLink("tok")],
+    ["storeLink", 410, "LINK_REVOKED", () => api.storeLink("tok")],
+    ["storeLink", 400, "LINK_INVALID", () => api.storeLink("tok")],
+    ["storeDownload", 404, "FILE_NOT_FOUND", () => api.storeDownload("tok", "phone")],
+    ["storeDownload", 410, "LINK_EXPIRED", () => api.storeDownload("tok", "phone")],
+    ["storeResendLinks", 429, "RATE_LIMITED", () => api.storeResendLinks("a@b.co")],
+    ["storeCheckout", 400, "CONSENT_REQUIRED", () => api.storeCheckout({ product_id: "open-it-anyway", terms_version: "2026-12-10", terms_accepted: true, marketing_opt_in: false })],
+    ["storeCheckout", 503, "STORE_NOT_CONFIGURED", () => api.storeCheckout({ product_id: "open-it-anyway", terms_version: "2026-12-10", terms_accepted: true, adult_confirmed: true, marketing_opt_in: false })],
+    ["storeOrder", 502, "STRIPE_ERROR", () => api.storeOrder("cs_x")],
+  ] as const)("%s: HTTP %i with code %s reaches the caller", async (_name, status, code, call) => {
+    mockInvoke.mockResolvedValue(httpError(status, { error: `server says ${code}`, code }));
+
+    await expect(call()).rejects.toMatchObject({
+      name: "ApiClientError",
+      code,
+      message: `server says ${code}`,
+    });
+  });
+
+  test("a coded body with an empty message keeps the code and uses the transport message", async () => {
+    mockInvoke.mockResolvedValue(httpError(429, { error: "", code: "RATE_LIMITED" }));
+    await expect(api.storeProducts()).rejects.toMatchObject({
+      code: "RATE_LIMITED",
+      message: "Edge Function returned a non-2xx status code",
+    });
+  });
+
+  test("a coded `data` body (adapter passthrough) wins over the context", async () => {
+    const json = jest.fn();
+    mockInvoke.mockResolvedValue({
+      data: { error: "Too many", code: "RATE_LIMITED" },
+      error: { message: "non-2xx", context: { json } },
+    });
+
+    await expect(api.storeResendLinks("a@b.co")).rejects.toMatchObject({ code: "RATE_LIMITED" });
+    expect(json).not.toHaveBeenCalled();
+  });
+
+  test("falls back to INVOKE_ERROR when the error has no context (network failure)", async () => {
+    mockInvoke.mockResolvedValue({ data: null, error: { message: "Failed to send a request to the Edge Function" } });
+
+    await expect(api.storeLink("tok")).rejects.toMatchObject({
+      code: "INVOKE_ERROR",
+      message: "Failed to send a request to the Edge Function",
+    });
+  });
+
+  test("falls back to INVOKE_ERROR when the body is not JSON", async () => {
+    mockInvoke.mockResolvedValue({
+      data: null,
+      error: {
+        message: "non-2xx",
+        context: { json: async () => { throw new SyntaxError("Unexpected token <"); } },
+      },
+    });
+
+    await expect(api.storeDownload("tok", "phone")).rejects.toMatchObject({ code: "INVOKE_ERROR", message: "non-2xx" });
+  });
+
+  test("falls back to INVOKE_ERROR when the JSON body has no code", async () => {
+    mockInvoke.mockResolvedValue(httpError(500, { message: "boom" }));
+    await expect(api.storeOrder("cs_x")).rejects.toMatchObject({ code: "INVOKE_ERROR" });
+  });
+
+  test("falls back to INVOKE_ERROR when context.json is not a function", async () => {
+    mockInvoke.mockResolvedValue({ data: null, error: { message: "relay error", context: { status: 500 } } });
+    await expect(api.storeProducts()).rejects.toMatchObject({ code: "INVOKE_ERROR", message: "relay error" });
+  });
+
+  test("a 200 reply carrying { error, code } still throws with that code", async () => {
+    mockInvoke.mockResolvedValue({ data: { error: "Paused", code: "PRODUCT_UNAVAILABLE" }, error: null });
+    await expect(
+      api.storeFreeSignup({ product_id: "calm-reset", email: "a@b.co", terms_version: "2026-12-10", terms_accepted: true, marketing_opt_in: false }),
+    ).rejects.toMatchObject({ code: "PRODUCT_UNAVAILABLE", message: "Paused" });
+  });
+
+  test("null data with no error throws EMPTY_RESPONSE", async () => {
+    mockInvoke.mockResolvedValue({ data: null, error: null });
+    await expect(api.storeProducts()).rejects.toMatchObject({ code: "EMPTY_RESPONSE" });
+  });
+
+  test.each([
+    ["storeProducts", () => api.storeProducts(), { items: [] }],
+    ["storeCheckout", () => api.storeCheckout({ product_id: "open-it-anyway", terms_version: "2026-12-10", terms_accepted: true, marketing_opt_in: false }), { url: "" }],
+    ["storeOrder", () => api.storeOrder("cs_x"), { ready: true }],
+    ["storeLink", () => api.storeLink("tok"), { title: "x" }],
+    ["storeResendLinks", () => api.storeResendLinks("a@b.co"), { ok: false }],
+    ["storeDownload", () => api.storeDownload("tok", "phone"), { filename: "x.pdf" }],
+  ] as const)("%s rejects a malformed success body with INVALID_RESPONSE", async (_name, call, body) => {
+    mockInvoke.mockResolvedValue({ data: body, error: null });
+    await expect(call()).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+  });
+});
